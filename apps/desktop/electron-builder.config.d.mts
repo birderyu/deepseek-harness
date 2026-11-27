@@ -9,18 +9,18 @@ export interface DesktopElectronBuilderConfig {
   readonly directories: {
     readonly output: string
   }
-  readonly files: readonly [
-    ...string[],
-    { readonly from: string, readonly to: 'dsh', readonly filter: readonly ['**/*'] },
-    { readonly from: string, readonly to: 'dsh/node_modules', readonly filter: readonly ['**/*'] },
-  ]
-  readonly extraMetadata: { readonly dshDesktopAppId: string }
+  readonly files: readonly (
+    | string
+    | { readonly from: string, readonly to: 'dsh' | 'dsh/node_modules', readonly filter: readonly ['**/*'] }
+  )[]
+  readonly extraMetadata: { readonly dshDesktopAppId: string, readonly dshMandatoryUpdatePolicy?: unknown }
   readonly asarUnpack: readonly string[]
-  readonly extraResources: readonly [
-    { readonly from: string, readonly to: 'runtime' },
-    { readonly from: string, readonly to: 'icon.png' },
-    ...{ readonly from: string, readonly to: 'tray.ico' }[],
-  ]
+  readonly extraResources: readonly (
+    | { readonly from: string, readonly to: 'runtime' }
+    | { readonly from: string, readonly to: 'icon.png' }
+    | { readonly from: string, readonly to: 'tray.ico' }
+    | { readonly from: string, readonly to: 'dsh' | 'dsh/node_modules', readonly filter: readonly ['**/*'] }
+  )[]
   readonly mac: {
     readonly extendInfo: {
       readonly CFBundleLocalizations: readonly string[]
@@ -37,6 +37,26 @@ export interface DesktopElectronBuilderConfig {
     readonly format: 'ULMO'
     readonly sign: boolean
     readonly writeUpdateInfo: boolean
+  }
+  readonly linux: {
+    readonly icon: string
+    readonly executableName: 'deepseek-harness'
+    readonly category: 'Development'
+    readonly maintainer: string
+    readonly syncDesktopName: true
+    readonly desktop: {
+      readonly entry: {
+        readonly Name: 'DeepSeek Harness'
+        readonly Comment: string
+        readonly MimeType: 'x-scheme-handler/dsh;'
+        readonly StartupWMClass: 'deepseek-harness'
+      }
+    }
+    readonly target: readonly ['deb']
+  }
+  readonly deb: {
+    readonly packageName: 'deepseek-harness'
+    readonly depends: readonly string[]
   }
   readonly win: {
     readonly forceCodeSigning: boolean

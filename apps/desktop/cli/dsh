@@ -11,4 +11,10 @@ while [ -L "$launcher" ]; do
   esac
 done
 resources=$(CDPATH= cd -- "$(dirname -- "$launcher")/../../.." && pwd -P)
+# Linux packages dsh beside the archive and runs it under the bundled standalone Node, which avoids
+# the host GLib collision with sharp's bundled libvips that Electron's Linux build has.
+if [ -d "$resources/dsh" ] && [ -x "$resources/runtime/primary-runtime/dependencies/node/bin/node" ]; then
+  exec "$resources/runtime/primary-runtime/dependencies/node/bin/node" --expose-internals \
+    "$resources/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"
+fi
 ELECTRON_RUN_AS_NODE=1 exec "$resources/../MacOS/DeepSeek Harness" --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"

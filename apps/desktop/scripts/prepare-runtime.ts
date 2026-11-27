@@ -19,18 +19,30 @@ const RUNTIME_ROOT = BUILD_PATHS.runtime
 
 type DesktopTarget = ReturnType<typeof desktopTargetPlatform>
 
-/** Extract the target Electron distribution and return its embedded Node version. */
-async function prepareElectron({ platform, arch }: DesktopTarget): Promise<string> {
+/** Extract the target Electron distribution and return its executable path. */
+async function extractElectron({ platform, arch }: DesktopTarget): Promise<string> {
   const require = createRequire(import.meta.url)
   const { version } = require('electron/package.json') as { version: string }
   const archive = await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'download:electron',
     () => downloadArtifact({ version, platform, arch, artifactName: 'electron', cacheRoot: BUILD_PATHS.downloads }))
   rmSync(BUILD_PATHS.electron, { recursive: true, force: true })
   await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'extract:electron', () => extractZip(archive, { dir: BUILD_PATHS.electron }))
-  const executable = join(BUILD_PATHS.electron, platform === 'win32' ? 'electron.exe' : 'Electron.app/Contents/MacOS/Electron')
+  // Extraction is the only required outcome here; executing the shell is the packaged launch's job.
+  return join(BUILD_PATHS.electron,
+    platform === 'win32' ? 'electron.exe' : platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : 'electron')
+}
+
+/** Read the Node version Electron embeds by running its Node mode. */
+function electronNodeVersion(executable: string): string {
   return execFileSync(executable, ['-p', 'process.versions.node'], {
     encoding: 'utf8', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   }).trim()
+}
+
+/** Read the version of the bundled standalone Node that runs the Linux Host. */
+function primaryNodeVersion(): string {
+  return execFileSync(join(RUNTIME_ROOT, 'primary-runtime', 'dependencies', 'node', 'bin', 'node'),
+    ['-p', 'process.versions.node'], { encoding: 'utf8' }).trim()
 }
 
 function prepareCli({ platform, arch }: DesktopTarget): void {
@@ -57,12 +69,21 @@ async function main(): Promise<void> {
     () => preparePrimaryRuntime({ deferSmoke: values['defer-primary-runtime-smoke'] }))
   let nodeVersion: string
   if (target.platform === 'win32') {
-    const [electron, primary] = await Promise.allSettled([prepareElectron(target), preparePrimary()])
+    const [electron, primary] = await Promise.allSettled([
+      extractElectron(target).then(electronNodeVersion), preparePrimary(),
+    ])
     if (electron.status === 'rejected') throw electron.reason
     if (primary.status === 'rejected') throw primary.reason
     nodeVersion = electron.value
+  } else if (target.platform === 'linux') {
+    // The Linux Host and CLI run under the bundled standalone Node, not Electron's Node mode:
+    // Electron links the host GLib, which collides with sharp's bundled libvips, and probing its
+    // Node mode would also require the build host's GTK/NSS libraries.
+    await extractElectron(target)
+    await preparePrimary()
+    nodeVersion = primaryNodeVersion()
   } else {
-    nodeVersion = await prepareElectron(target)
+    nodeVersion = electronNodeVersion(await extractElectron(target))
     await preparePrimary()
   }
   const { pnpm } = await readPrimaryRuntime(join(RUNTIME_ROOT, 'primary-runtime'))

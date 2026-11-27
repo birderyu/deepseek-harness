@@ -66,7 +66,9 @@ export function createElectronBuilderConfig(
   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
   const packagesWindows = resolvedPlatform === 'win32'
-  const policy = packagesMacOS && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
+  const packagesLinux = resolvedPlatform === 'linux'
+  // Linux builds are local unsigned packages: no update deployment, policy or release identity exists.
+  const policy = (packagesMacOS || packagesLinux) && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
   if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
@@ -152,13 +154,23 @@ export function createElectronBuilderConfig(
       'package.json',
       '!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map',
       '!node_modules/**/*.tsbuildinfo',
-      { from: buildPaths.dsh, to: 'dsh', filter: ['**/*'] },
-      // electron-builder excludes a source directory's root node_modules.
-      { from: join(buildPaths.dsh, 'node_modules'), to: 'dsh/node_modules', filter: ['**/*'] },
+      // Linux runs the Host under the bundled standalone Node, which cannot read an ASAR archive, so its
+      // dsh tree ships beside the archive as an extra resource instead.
+      ...(packagesLinux ? [] : [
+        { from: buildPaths.dsh, to: 'dsh', filter: ['**/*'] },
+        // electron-builder excludes a source directory's root node_modules.
+        { from: join(buildPaths.dsh, 'node_modules'), to: 'dsh/node_modules', filter: ['**/*'] },
+      ]),
     ],
     asarUnpack: unpack,
     extraResources: [
       { from: buildPaths.runtime, to: 'runtime' },
+      ...(packagesLinux ? [
+        { from: buildPaths.dsh, to: 'dsh', filter: ['**/*'] },
+        // electron-builder's copy filter always skips a copied tree's root node_modules, so the dsh
+        // dependency tree needs its own entry (same reason the archive has one).
+        { from: join(buildPaths.dsh, 'node_modules'), to: 'dsh/node_modules', filter: ['**/*'] },
+      ] : []),
       { from: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)), to: 'icon.png' },
       // Windows tray bitmaps; macOS keeps the Dock and ships no menu bar icon.
       ...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url)), to: 'tray.ico' }] : []),
@@ -188,10 +200,13 @@ export function createElectronBuilderConfig(
       writeUpdateInfo: false,
     },
     beforePack: async context => {
-      const office = await officePackageDirectories(buildPaths.dsh, { platform: resolvedPlatform, arch: resolvedArch })
-      const patterns = office.map(directory => `**/${relative(buildPaths.dsh, directory).split(sep).join('/')}/**/*`)
-      const existing = context.packager.config.asarUnpack ?? []
-      context.packager.config.asarUnpack = [...(typeof existing === 'string' ? [existing] : existing), ...patterns]
+      // A Linux dsh tree is an extra resource outside the archive, so it has no ASAR entries to unpack.
+      if (!packagesLinux) {
+        const office = await officePackageDirectories(buildPaths.dsh, { platform: resolvedPlatform, arch: resolvedArch })
+        const patterns = office.map(directory => `**/${relative(buildPaths.dsh, directory).split(sep).join('/')}/**/*`)
+        const existing = context.packager.config.asarUnpack ?? []
+        context.packager.config.asarUnpack = [...(typeof existing === 'string' ? [existing] : existing), ...patterns]
+      }
       if (packagesWindows) windowsCode = await prepareWindowsAsarUnpack(context, buildPaths.dsh)
       if (windowsSigner !== undefined) {
         primaryRuntimeDestination = join(context.appOutDir, 'resources', 'runtime', 'primary-runtime')
@@ -255,8 +270,65 @@ export function createElectronBuilderConfig(
       target: ['nsis'],
     },
     linux: {
+      // Size-named PNGs rendered by `scripts/render-linux-icons.ts`, so electron-builder fills the
+      // standard hicolor directories instead of one made-up `<width>x<height>` directory.
+      icon: join(buildPaths.root, 'linux-icons'),
+      executableName: 'deepseek-harness',
       category: 'Development',
-      target: ['AppImage'],
+      // dpkg requires an author-email maintainer; this build is a local, unsigned package.
+      maintainer: 'DeepSeek Harness local build <dsh-local-build@localhost>',
+      // Keep the desktop file name equal to the executable name so the dsh:// handler resolves.
+      syncDesktopName: true,
+      desktop: {
+        entry: {
+          Name: 'DeepSeek Harness',
+          Comment: 'Desktop shell for the DeepSeek Harness agent',
+          MimeType: 'x-scheme-handler/dsh;',
+          StartupWMClass: 'deepseek-harness',
+        },
+      },
+      target: ['deb'],
+    },
+    deb: {
+      // Debian package names are lowercase and the scoped package name cannot be used, so name the
+      // package explicitly; `linux.packageName` is not part of electron-builder's Linux schema.
+      packageName: 'deepseek-harness',
+      // Direct shared-library requirements read from the prepared Linux payload's ELF headers:
+      // Electron needs GTK/X11/NSS/GBM/ALSA/AT-SPI/cups/dbus/udev, and the bundled Node, libvips,
+      // node-pty and koffi need libstdc++6. Every name below exists under this spelling on
+      // Debian 10 based systems, including UOS 20; libgcc is left to libstdc++6's own dependency.
+      depends: [
+        'libasound2',
+        'libatk-bridge2.0-0',
+        'libatk1.0-0',
+        'libatspi2.0-0',
+        'libcairo2',
+        'libcups2',
+        'libdbus-1-3',
+        'libexpat1',
+        'libgbm1',
+        'libglib2.0-0',
+        'libgtk-3-0',
+        'libnotify4',
+        'libnspr4',
+        'libnss3',
+        'libpango-1.0-0',
+        'libsecret-1-0',
+        'libstdc++6',
+        'libudev1',
+        'libuuid1',
+        'libx11-6',
+        'libxcb1',
+        'libxcomposite1',
+        'libxdamage1',
+        'libxext6',
+        'libxfixes3',
+        'libxkbcommon0',
+        'libxrandr2',
+        'libxss1',
+        'libxtst6',
+        'xdg-utils',
+      ],
     },
     nsis: {
       uninstallDisplayName: '${productName}',

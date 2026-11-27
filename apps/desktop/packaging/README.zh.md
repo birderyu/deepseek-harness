@@ -19,6 +19,7 @@ description: "在本地或 Windows／macOS Actions 中生成 Desktop 安装包�
 - [macOS 自托管打包](#macos-actions)
 - [未签名 Windows 测试安装包](#unsigned-windows-test-installer)
 - [无发布签名的本地 macOS DMG](#local-macos-dmg-without-release-signing)
+- [无发布签名的本地 Linux DEB](#local-linux-deb)
 - [macOS 发布签名与诊断](#macos-release-signing)
 - [目录构建与准备](#directory-and-preparation)
 - [用回环 registry 安装本地 Official 包](#local-official-bundles-from-a-loopback-registry)
@@ -97,7 +98,7 @@ pnpm run package:desktop:mac:x64
 pnpm run package:desktop:win:x64
 ```
 
-macOS arm64 命令要求 Apple Silicon。macOS x64 命令可以在 Intel macOS 或带 Rosetta 的 Apple Silicon 上运行。Windows x64 命令要求 Windows x64。Linux 不是受支持的 Desktop 发布目标。
+macOS arm64 命令要求 Apple Silicon。macOS x64 命令可以在 Intel macOS 或带 Rosetta 的 Apple Silicon 上运行。Windows x64 命令要求 Windows x64。Linux 不是受支持的 Desktop 发布目标；未签名的本地安装包见[本地 Linux DEB](#local-linux-deb)。
 
 macOS 正式发布和本地未签名 DMG 都通过 [electron-builder 配置](../scripts/electron-builder-config.mjs)中的 `dmg.format: 'ULMO'` 使用 LZMA 压缩。[构建时补丁](../../../patches/app-builder-lib@26.17.0.patch)为固定版本 builder 的校验规则和 TypeScript 声明添加此格式。
 
@@ -177,6 +178,51 @@ pnpm run package:desktop:mac:x64:unsigned
 添加 `--check` 仅验证本地配置和工具而不构建，或添加 `--dir` 只生成解包应用。DMG 路径为 `apps/desktop/.desktop-build/targets/<target>/unsigned-artifacts/deepseek-harness-<version>-mac-<arch>-unsigned.dmg`。所有检查通过后，命令打印 `DMG:` 及其绝对路径。打开后将应用复制到本地测试目录。
 
 这些命令忽略 `.env.macos` 和继承的发布配置，使用 `com.deepseek.harness` 作为应用 ID，并省略自动更新和强制更新配置。构建工具、标准网络代理与 `DSH_DESKTOP_NPM_REGISTRY` 仍可从 shell 提供。它们跳过 Developer ID 签名、Apple 公证、临时签名钥匙串和公证代理修改。Electron 使用无需证书的本地 ad-hoc 签名，以便修改后的可执行文件能够运行；DMG 不签名。准备阶段和组装后的应用仍执行运行时完整性与冒烟检查。本地构建不生成更新源、ZIP 或发布完成记录，上传命令无法发布这些产物。macOS 可能要求在“系统设置 → 隐私与安全性”中批准打开未经公证的应用。这类构建不放入 Computer Use helper，Computer Use 准备时会报告 helper 缺失。
+
+<a id="local-linux-deb"></a>
+
+## 无发布签名的本地 Linux DEB
+
+Linux 目标是为 x64 Linux 桌面（包括统信 UOS 20 及其他 Debian 10 衍生版）准备的本地未签名安装包。它不产生发布记录、更新源、签名或上传，也不能从 AppImage 运行。请在同时承担验收的 Linux x64 机器上构建；该宿主需要 Node 24.22.3 或更新版本、锁定版本的 pnpm、Git、`tar`，以及 fpm 生成 Debian 包所用的 `xz`。所有原生依赖都带 Linux x64 prebuild，只有在 prebuild 无法加载时才需要 Python 3、make 与 C++ 工具链。若网络需要代理，请导出 `HTTPS_PROXY`/`HTTP_PROXY` 并设置 `NODE_USE_ENV_PROXY=1`，使运行时下载器的 `fetch` 走代理；electron-builder 的工具下载也读取相同代理变量。链路很慢时可调大 `DSH_RESOURCE_DOWNLOAD_TIMEOUT_MS`（默认 300000）。打包不会在构建机上执行 Electron（只解压 shell 分发包），Host 与 CLI 使用随包的独立 Node，因此无 X11/GTK 的无头 Debian 构建镜像即可完成。primary-runtime smoke 会实际执行随包的 Node 与 Python，因此该宿主需能加载 glibc 与 libstdc++：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --dir apps/desktop run check:linux:x64
+pnpm run package:desktop:linux:x64:dir
+pnpm run package:desktop:linux:x64
+```
+
+`check:linux:x64` 只校验配置与宿主工具，不执行构建。`:dir` 命令停在可直接运行的 `linux-unpacked/` 目录，供首次启动检查；最后一条命令写出 `deepseek-harness-<version>-linux-amd64-unsigned.deb`（electron-builder 按 Debian 架构命名产物）。两者都落在 `apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts/` 下，打包命令会打印 `DEB:` 及其绝对路径。
+
+组装后的应用体积较大：按 Linux 载荷实测，Electron 分发包约 283 MB，dsh 树约 475 MB，随包的 Node/Python 运行时约 396 MB，安装约需 1.2 GB。打包期间目标构建目录会复制这些输入，请预留数 GB 空间。
+
+Linux 的打包布局在三点上不同于 macOS 与 Windows：
+
+- Host 与安装后的 `dsh` 命令都由 `resources/runtime/primary-runtime` 中随包携带的独立 Node 运行。Electron 的 Linux Node 模式会链接宿主的 GLib，与 `sharp` 加载的 libvips 冲突。
+- 因此 dsh 目录以 `resources/dsh` 的形式放在 `app.asar` 旁边：普通 Node 无法读取 ASAR 归档，Host、插件与 CLI 都必须从真实文件解析。
+- 主窗口、欢迎窗口与托盘图标使用 `resources/icon.png`；关闭窗口时隐藏到托盘，桌面无法创建托盘图标时改为走常规确认退出。
+- `.deb` 会安装标准 hicolor 图标集（16 至 512 px，由 `scripts/render-linux-icons.ts` 生成）以及 `deepseek-harness.desktop` 条目，其 `StartupWMClass` 与打包的 `desktopName` 一致，UOS 因此能把运行窗口关联到启动器图标。
+
+`pnpm --dir apps/desktop run package:linux:x64 -- --prepare-only` 在运行时与 Host 准备完成后停止，是把打包失败与安装包失败区分开的最快方式。
+
+安装前，先从一个终端启动 `linux-unpacked/deepseek-harness`，确认工作区能打开。然后执行 `sudo apt install ./deepseek-harness-<version>-linux-amd64-unsigned.deb`（或 `sudo dpkg -i`），再通过桌面条目重复检查。不要加 `--no-sandbox`；Chromium 沙箱依赖可用的用户命名空间或随包携带的 SUID helper，`.deb` 的 after-install 脚本只在用户命名空间不可用时设置 SUID 位。如果 Chromium 仍报 `chrome-sandbox` 配置不正确，手工恢复该权限：
+
+```sh
+sudo chown root:root "/opt/DeepSeek Harness/chrome-sandbox"
+sudo chmod 4755 "/opt/DeepSeek Harness/chrome-sandbox"
+```
+
+`dsh` 命令是可选项：应用菜单的“管理 dsh 命令”会把它链接到 `~/.local/bin`，桌面会话需将该目录纳入 `PATH`，终端才能找到它。安装包依赖[electron-builder 配置](../scripts/electron-builder-config.mjs)中列出的 GTK、NSS、XTest、AT-SPI 与 Secret 库；它不会替换或升级 UOS 系统库。用 `getconf GNU_LIBC_VERSION` 确认目标基线；随包的 Electron 44、Node 24.22.3 与 `manylinux_2_28` Python wheel 需要 glibc 2.28 或更新版本。
+
+载荷自身的 Linux 基线来自已准备 ELF 文件的实测而非假设：Electron 44.11.5 主二进制需要 `GLIBC_2.25`，随包 Node 24.22.3 需要 `GLIBC_2.28` 及 `GLIBCXX_3.4.21`/`CXXABI_1.3.11`，CPython 3.12 载荷及其 wheel 最高需要 `GLIBC_2.27`，sharp 的 libvips 8.18.7 与 node-pty prebuild 需要 `GLIBC_2.28` 及 `CXXABI_1.3.11`，koffi 需要 `GLIBC_2.17`。UOS 20 的 glibc 2.28 与 GCC 8 libstdc++ 恰好满足；更旧的 glibc 无法运行该载荷。
+
+安装后先确认所有共享库都能解析，再判断是否为启动失败：
+
+```sh
+ldd "/opt/DeepSeek Harness/deepseek-harness" | grep "not found"
+```
+
+沙箱内命令执行需要平台 runner：优先 `bwrap`（bubblewrap），否则使用 Landlock launcher，后者要求内核支持 Landlock（`5.13` 或更新）。既无 Landlock 又无 `bwrap` 时会失败关闭，不会以无约束方式运行；UOS 内核早于 Landlock 时，请安装发行版提供的 `bubblewrap` 包。打包不会添加 `--no-sandbox`，也不会削弱策略。
 
 <a id="macos-release-signing"></a>
 

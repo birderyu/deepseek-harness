@@ -171,7 +171,8 @@ export class DesktopCommandManager {
 
   private async inspect(): Promise<CommandState> {
     const state = await this.worker('inspect')
-    if (process.platform !== 'darwin') return state
+    // POSIX login shells resolve `dsh` the same way; Windows reports its own lookup from the worker.
+    if (process.platform === 'win32') return state
     try {
       return { ...state, ...await shellCommand() }
     } catch {

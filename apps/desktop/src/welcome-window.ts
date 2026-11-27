@@ -58,7 +58,10 @@ let disposeActiveHandlers: (() => void) | undefined
  */
 export async function openWelcomeWindow(locale: DesktopLocale, operations: WelcomeOperations): Promise<BrowserWindow> {
   const options = welcomeWindowOptions(process.platform, locale)
-  const window = new BrowserWindow(options)
+  // Linux keeps no bundle icon, so the window itself must carry one.
+  const window = new BrowserWindow(process.platform === 'linux'
+    ? { ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon-windows.png') }
+    : options)
   disposeActiveHandlers?.()
   let active = true
   const disposeHandlers = (): void => {

@@ -19,6 +19,7 @@ Build Desktop installers locally or through Windows or macOS Actions, choose dep
 - [macOS self-hosted packaging](#macos-actions)
 - [Unsigned Windows test installer](#unsigned-windows-test-installer)
 - [Local macOS DMG without release signing](#local-macos-dmg-without-release-signing)
+- [Local Linux DEB without release signing](#local-linux-deb)
 - [macOS release signing and diagnostics](#macos-release-signing)
 - [Directory builds and preparation](#directory-and-preparation)
 - [Local Official bundles from a loopback registry](#local-official-bundles-from-a-loopback-registry)
@@ -97,7 +98,7 @@ pnpm run package:desktop:mac:x64
 pnpm run package:desktop:win:x64
 ```
 
-The macOS arm64 command requires Apple Silicon. The macOS x64 command runs on Intel macOS or Apple Silicon with Rosetta. The Windows x64 command requires Windows x64. Linux is not a supported Desktop release target.
+The macOS arm64 command requires Apple Silicon. The macOS x64 command runs on Intel macOS or Apple Silicon with Rosetta. The Windows x64 command requires Windows x64. Linux is not a supported Desktop release target; [the local Linux DEB](#local-linux-deb) covers the unsigned local package.
 
 Both release and local unsigned macOS DMGs use LZMA compression (`dmg.format: 'ULMO'`) in [the electron-builder configuration](../scripts/electron-builder-config.mjs). A [build-time patch](../../../patches/app-builder-lib@26.17.0.patch) adds this format to the pinned builder's validation and TypeScript declarations.
 
@@ -177,6 +178,51 @@ pnpm run package:desktop:mac:x64:unsigned
 Add `--check` to validate local configuration and tools without building, or `--dir` to stop at the unpacked application. The DMG is `apps/desktop/.desktop-build/targets/<target>/unsigned-artifacts/deepseek-harness-<version>-mac-<arch>-unsigned.dmg`. After all checks pass, the command prints `DMG:` followed by its absolute path. Open it and copy the application to a local test directory.
 
 These commands ignore `.env.macos` and inherited release settings, use `com.deepseek.harness` as the app ID, and omit automatic-update and mandatory-update configuration. Build tools, standard network proxies, and `DSH_DESKTOP_NPM_REGISTRY` remain available from the shell. They skip Developer ID signing, Apple notarization, temporary signing keychains, and notarization proxy changes. Electron receives a local ad-hoc signature without certificates so the modified executable can run; the DMG is unsigned. Both preparation and the assembled application still run runtime integrity and smoke checks. Local builds omit update feeds, ZIPs, and release completion records, and the upload commands cannot publish them. macOS may require approval in System Settings → Privacy & Security to open an unnotarized application. These builds stage no Computer Use helper, so Computer Use reports the missing helper when it prepares.
+
+<a id="local-linux-deb"></a>
+
+## Local Linux DEB without release signing
+
+The Linux target is a local, unsigned package for x64 Linux desktops, including UOS 20 and other Debian 10 derivatives. It produces no release record, update feed, signature, or upload, and it cannot run from an AppImage. Build it on the Linux x64 machine that will also run the checks. That host needs Node 24.22.3 or newer, the pinned pnpm, Git, `tar`, and `xz` for fpm's Debian compressor; every native dependency ships a Linux x64 prebuild, so Python 3, make, and a C++ toolchain are needed only when a prebuild cannot load. When the network is reached through a proxy, export `HTTPS_PROXY`/`HTTP_PROXY` and set `NODE_USE_ENV_PROXY=1` so the runtime downloader's `fetch` uses it; electron-builder's tool downloads read the same proxy variables. Raise `DSH_RESOURCE_DOWNLOAD_TIMEOUT_MS` (default 300000) for very slow links. Packaging never executes Electron on the build host — the shell distribution is only extracted — and the Host/CLI run the bundled standalone Node, so a headless Debian build image works without X11 or GTK. The primary-runtime smoke does execute the bundled Node and Python, so glibc and libstdc++ must be loadable there:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --dir apps/desktop run check:linux:x64
+pnpm run package:desktop:linux:x64:dir
+pnpm run package:desktop:linux:x64
+```
+
+`check:linux:x64` validates configuration and host tools without building. The `:dir` command stops at a runnable `linux-unpacked/` directory for the first launch check; the last command writes `deepseek-harness-<version>-linux-amd64-unsigned.deb` (electron-builder names Debian artifacts after the Debian architecture). Both land under `apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts/`, and the packaging command prints `DEB:` followed by the absolute path.
+
+The assembled application is large: measured on the Linux payload, the Electron distribution is about 283 MB, the dsh tree about 475 MB, and the bundled Node/Python runtime about 396 MB, so an installation needs roughly 1.2 GB. Reserve several gigabytes for the target build directory, which duplicates those inputs while packaging.
+
+The Linux layout differs from the packaged macOS and Windows layouts in three ways:
+
+- The Host and the installed `dsh` command run under the bundled standalone Node in `resources/runtime/primary-runtime`. Electron's Linux Node mode links the host GLib, which collides with the libvips that `sharp` loads.
+- The dsh tree therefore ships as the `resources/dsh` directory beside `app.asar`: an ordinary Node cannot read an ASAR archive, so the Host, its plugins, and the CLI resolve from real files.
+- The application window, welcome window, and tray use `resources/icon.png`; closing the window hides it to the tray, and quits through the ordinary confirmation when the desktop cannot create a tray icon.
+- The `.deb` installs a standard hicolor icon set (16 through 512 px, rendered by `scripts/render-linux-icons.ts`) and a `deepseek-harness.desktop` entry whose `StartupWMClass` matches the packaged `desktopName`, so UOS associates the running window with its launcher icon.
+
+`pnpm --dir apps/desktop run package:linux:x64 -- --prepare-only` stops after runtime and Host preparation, which is the quickest way to isolate a packaging failure from an installer failure.
+
+Before installing, launch `linux-unpacked/deepseek-harness` from a terminal and confirm the workspace opens. Then install with `sudo apt install ./deepseek-harness-<version>-linux-amd64-unsigned.deb` (or `sudo dpkg -i`) and repeat the check through the desktop entry. Do not pass `--no-sandbox`; Chromium's sandbox needs either working user namespaces or the packaged SUID helper, and the `.deb` after-install script sets the SUID mode only when user namespaces are unavailable. If Chromium still reports that `chrome-sandbox` is not configured correctly, restore that mode by hand:
+
+```sh
+sudo chown root:root "/opt/DeepSeek Harness/chrome-sandbox"
+sudo chmod 4755 "/opt/DeepSeek Harness/chrome-sandbox"
+```
+
+The `dsh` command is optional: Application → Manage dsh Command links it into `~/.local/bin`, which the desktop session must include in `PATH` for a terminal to find it. The package depends on the GTK, NSS, XTest, AT-SPI, and Secret libraries listed in [the electron-builder configuration](../scripts/electron-builder-config.mjs); it never replaces or upgrades UOS system libraries. Confirm the target baseline with `getconf GNU_LIBC_VERSION`; the bundled Electron 44, Node 24.22.3, and `manylinux_2_28` Python wheels need glibc 2.28 or newer.
+
+The payload's own Linux baseline was read from the prepared ELF files, not assumed: Electron 44.11.5's main binary needs `GLIBC_2.25`, the bundled Node 24.22.3 needs `GLIBC_2.28` with `GLIBCXX_3.4.21`/`CXXABI_1.3.11`, the CPython 3.12 payload and its wheels need at most `GLIBC_2.27`, sharp's libvips 8.18.7 and the node-pty prebuild need `GLIBC_2.28` with `CXXABI_1.3.11`, and koffi needs `GLIBC_2.17`. UOS 20's glibc 2.28 and its GCC 8 libstdc++ meet these exactly; an older glibc cannot run this payload.
+
+After installation, confirm every shared library resolves before reporting a launch failure:
+
+```sh
+ldd "/opt/DeepSeek Harness/deepseek-harness" | grep "not found"
+```
+
+Sandboxed command execution needs the platform runner: `bwrap` (bubblewrap) first, otherwise the Landlock launcher, which requires a kernel with Landlock (`5.13` or newer). A kernel without Landlock and no `bwrap` fails closed rather than running unconfined, so install the distribution's `bubblewrap` package when the UOS kernel predates Landlock. Packaging never adds `--no-sandbox` and never weakens the policy.
 
 <a id="macos-release-signing"></a>
 
